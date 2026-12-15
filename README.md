@@ -32,3 +32,22 @@ Não é necessário root para o scan TCP (`connect scan`).
 chmod +x discover.sh
 
 ./discover.sh <ALVO> [TIMEOUT_PORTAS] [BATCH]
+
+
+# Escanear a /24 inteira (base de 3 octetos)
+./discover.sh 10.200.171
+
+# Escanear em notação CIDR
+./discover.sh 10.200.171.0/24
+
+# Escanear um intervalo específico
+./discover.sh 10.200.171.1-100
+
+# Escanear um único IP
+./discover.sh 10.200.171.101
+
+# Ajustar timeout e lote para redes com maior latência (Windows/cloud)
+./discover.sh 10.200.171.0/24 0.5 500
+
+# Salvar a saída em arquivo
+./discover.sh 10.200.171.0/24 0.5 500 | tee scan.txt
