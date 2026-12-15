@@ -1,88 +1,134 @@
 #!/bin/bash
-# discover.sh — descobre hosts + portas + serviços sem nmap
-# Uso: ./discover.sh [SUBNET_BASE] [TIMEOUT_PORTAS] [BATCH]
-# Ex.: ./discover.sh 10.200.171 0.3 500
+# discover.sh — descobre hosts + portas + serviços sem nmap (faixa manual)
+# Uso: ./discover.sh <ALVO> [TIMEOUT_PORTAS] [BATCH]
+# Exemplos de ALVO:
+#   10.200.171            (equivale a 10.200.171.0/24)
+#   10.200.171.0/24       (CIDR)
+#   10.200.171.1-50       (intervalo)
+#   10.200.171.101        (IP único)
 
 set -u
 
-# --- Detecta subnet automaticamente ---
-if [ $# -ge 1 ]; then
-    SUBNET="$1"
-else
-    SUBNET=$(ip route | awk '/proto kernel/ && /scope link/ && !/default/ {print $1; exit}' \
-             | cut -d/ -f1 | cut -d. -f1-3)
-    if [ -z "$SUBNET" ]; then
-        echo "[-] Não consegui detectar a subnet. Informe como argumento: ./discover.sh 10.200.171" >&2
-        exit 1
-    fi
+if [ $# -lt 1 ]; then
+    echo "Uso: $0 <ALVO> [TIMEOUT_PORTAS] [BATCH]" >&2
+    echo "Ex.: $0 10.200.171.0/24 0.5 500" >&2
+    echo "     $0 10.200.171 0.5 500" >&2
+    echo "     $0 10.200.171.1-100 0.3 500" >&2
+    exit 1
 fi
 
+TARGET="$1"
 P_TIMEOUT="${2:-0.3}"
 BATCH="${3:-500}"
 
 command -v python3 >/dev/null 2>&1 || { echo "[-] python3 não encontrado" >&2; exit 1; }
 
-echo "[*] Subnet alvo: ${SUBNET}.0/24"
-
 LIVE_DIR=$(mktemp -d)
 LIVE_FILE=$(mktemp)
 trap 'rm -rf "$LIVE_DIR" "$LIVE_FILE"' EXIT
 
+# ---------- Expansão da faixa de IP via Python ----------
+python3 - "$TARGET" > "$LIVE_FILE" <<'PY'
+import sys, ipaddress
+
+arg = sys.argv[1].strip()
+
+def expand(arg):
+    # Base 3 octetos: 10.200.171 -> 10.200.171.0/24
+    parts = arg.split(".")
+    if len(parts) == 3 and all(p.isdigit() for p in parts):
+        arg = arg + ".0/24"
+
+    # Intervalo: 10.200.171.1-50
+    if "-" in arg and "/" not in arg:
+        base, rng = arg.rsplit(".", 1)
+        if "-" in rng:
+            start, end = rng.split("-", 1)
+            if start.isdigit() and end.isdigit():
+                for i in range(int(start), int(end) + 1):
+                    yield f"{base}.{i}"
+                return
+
+    # CIDR ou IP único
+    net = ipaddress.ip_network(arg, strict=False)
+    if net.num_addresses <= 2:
+        for ip in net:
+            yield str(ip)
+    else:
+        for ip in net.hosts():
+            yield str(ip)
+
+for ip in expand(arg):
+    print(ip)
+PY
+
+TOTAL_IPS=$(wc -l < "$LIVE_FILE")
+if [ "$TOTAL_IPS" -eq 0 ]; then
+    echo "[-] Nenhum IP válido na faixa informada: $TARGET" >&2
+    exit 1
+fi
+
+echo "[*] Alvo: $TARGET ($TOTAL_IPS IP(s))"
+
 # ---------- FASE 1: Ping sweep paralelo ----------
 echo "[*] Fase 1: ping sweep..."
-for i in $(seq 1 254); do
+while read -r ip; do
     (
-        if ping -c 1 -W 1 "${SUBNET}.${i}" >/dev/null 2>&1; then
-            touch "${LIVE_DIR}/$(printf '%03d' "$i")"
+        if ping -c 1 -W 1 "$ip" >/dev/null 2>&1; then
+            echo "$ip" >> "${LIVE_DIR}/alive.list"
         fi
     ) &
-done
+done < "$LIVE_FILE"
 wait
+
+touch "${LIVE_DIR}/alive.list"
 
 # ---------- FASE 1b: fallback TCP para hosts que bloqueiam ICMP ----------
 COMMON_TCP=(22 80 443 445 53 88 389 636 3389 5985 8080 8443)
 echo "[*] Fase 1b: fallback TCP (hosts que bloqueiam ICMP)..."
-for i in $(seq 1 254); do
-    [ -f "${LIVE_DIR}/$(printf '%03d' "$i")" ] && continue
+while read -r ip; do
+    if grep -Fxq "$ip" "${LIVE_DIR}/alive.list" 2>/dev/null; then
+        continue
+    fi
     (
         for p in "${COMMON_TCP[@]}"; do
-            if timeout 0.3 bash -c "echo > /dev/tcp/${SUBNET}.${i}/${p}" 2>/dev/null; then
-                touch "${LIVE_DIR}/$(printf '%03d' "$i")"
+            if timeout 0.3 bash -c "echo > /dev/tcp/${ip}/${p}" 2>/dev/null; then
+                echo "$ip" >> "${LIVE_DIR}/alive.list"
                 break
             fi
         done
     ) &
-done
+done < "$LIVE_FILE"
 wait
 
-# ---------- FASE 1c: ARP (vizinhos L2) ----------
+# ---------- FASE 1c: ARP (corrigido) ----------
 IFACE=$(ip -br a | awk '/UP/ && !/lo/ {print $1; exit}')
 if [ -n "${IFACE:-}" ] && command -v ip >/dev/null; then
     ip neigh show dev "$IFACE" 2>/dev/null \
-      | awk '$3 != "FAILED" && $3 != "INCOMPLETE" {print $1}' \
-      | awk -F. -v s="$SUBNET" '$1"."$2"."$3 == s {print $0}' \
+      | awk '$NF !~ /(FAILED|INCOMPLETE)/ && $1 ~ /^[0-9]+\./ {print $1}' \
       | while read -r ip; do
-            last="${ip##*.}"
-            touch "${LIVE_DIR}/$(printf '%03d' "$last")"
+            if grep -Fxq "$ip" "$LIVE_FILE" 2>/dev/null; then
+                echo "$ip" >> "${LIVE_DIR}/alive.list"
+            fi
         done
 fi
 
-# Agrega lista de hosts vivos
-for f in "$LIVE_DIR"/[0-9]*; do
-    [ -f "$f" ] || continue
-    n=$(basename "$f")
-    echo "${SUBNET}.$((10#$n))"
-done | sort -t. -k4 -n > "$LIVE_FILE"
+sort -u -t. -k1,1n -k2,2n -k3,3n -k4,4n "${LIVE_DIR}/alive.list" > "${LIVE_DIR}/alive.sorted"
 
-COUNT=$(wc -l < "$LIVE_FILE")
+COUNT=$(wc -l < "${LIVE_DIR}/alive.sorted")
 echo "[+] $COUNT host(s) ativo(s):"
-cat "$LIVE_FILE"
+cat "${LIVE_DIR}/alive.sorted"
 echo
+
+if [ "$COUNT" -eq 0 ]; then
+    echo "[!] Nenhum host ativo encontrado na faixa informada."
+    exit 0
+fi
 
 # ---------- FASE 2: scan de portas + serviços ----------
 echo "[*] Fase 2: portas TCP abertas e serviços..."
-python3 - "$LIVE_FILE" "$P_TIMEOUT" "$BATCH" <<'PY'
-import sys, socket, selectors, time, errno, resource
+python3 - "${LIVE_DIR}/alive.sorted" "$P_TIMEOUT" "$BATCH" <<'PY'
+import sys, socket, selectors, time, errno, resource, subprocess
 
 hosts_file = sys.argv[1]
 timeout    = float(sys.argv[2])
@@ -105,7 +151,31 @@ SERVICE_MAP = {
     9200:"http", 9389:"adws", 27017:"mongod",
 }
 
+# Coleta IPs locais para evitar auto-scan / portas efêmeras
+local_ips = set()
+try:
+    out = subprocess.check_output(["ip", "-o", "-4", "addr", "show"], text=True)
+    for line in out.splitlines():
+        parts = line.split()
+        if len(parts) >= 4:
+            local_ips.add(parts[3].split("/")[0])
+except Exception:
+    pass
+local_ips.add("127.0.0.1")
+
+def confirm_port(ip, port, t=0.25):
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(t)
+    try:
+        return s.connect_ex((ip, port)) == 0
+    except Exception:
+        return False
+    finally:
+        s.close()
+
 def scan_host(ip):
+    if ip in local_ips:
+        return []
     open_ports = []
     for start in range(1, 65536, batch):
         sel = selectors.DefaultSelector()
@@ -141,7 +211,12 @@ def scan_host(ip):
             except Exception: pass
             s.close()
         sel.close()
-    return sorted(set(open_ports))
+    # Remove duplicatas e confirma cada porta aberta para evitar falso positivo
+    confirmed = []
+    for p in sorted(set(open_ports)):
+        if confirm_port(ip, p):
+            confirmed.append(p)
+    return confirmed
 
 def host_name(ip):
     try:
@@ -164,11 +239,9 @@ with open(hosts_file) as f:
     hosts = [l.strip() for l in f if l.strip()]
 
 for ip in hosts:
+    if ip in local_ips:
+        continue
     ports = scan_host(ip)
     if ports:
         print_report(ip, ports)
-    else:
-        print(f"Nmap scan report for {host_name(ip)} ({ip})")
-        print("(nenhuma porta TCP aberta nas 65535)")
-        print()
 PY
