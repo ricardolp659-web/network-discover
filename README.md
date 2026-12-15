@@ -37,3 +37,32 @@ Não requer root para TCP connect scan nem para a detecção de UDP `closed` via
 ```bash
 chmod +x discover.sh
 ./discover.sh <ALVO> [opções]
+
+
+
+
+Exemplos
+
+# Varredura completa TCP da /24 (UDP top)
+./discover.sh 10.200.171.0/24
+
+# Varredura rápida (top TCP + top UDP)
+./discover.sh 10.200.171.0/24 -p top
+
+# Apenas portas específicas
+./discover.sh 10.200.171.122 -p 53,88,389,445,636,3389 --udp-ports 53,88,389
+
+# UDP completo
+./discover.sh 10.200.171.122 --udp-all
+
+# Alvo IPv6
+./discover.sh 2001:db8::/120 -p top
+
+# Evasão / controle de taxa
+./discover.sh 10.200.171.0/24 --rate 100 --shuffle --batch 500 --retries 1
+
+# Forçar scan de todos os IPs sem descoberta
+./discover.sh 10.200.171.0/24 -Pn -p top
+
+# Salvar saída
+./discover.sh 10.200.171.0/24 -p top | tee scan.txt
