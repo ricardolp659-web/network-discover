@@ -34,6 +34,8 @@ chmod +x discover.sh
 ./discover.sh <ALVO> [TIMEOUT_PORTAS] [BATCH]
 
 
+
+Exemplos
 # Escanear a /24 inteira (base de 3 octetos)
 ./discover.sh 10.200.171
 
