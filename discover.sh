@@ -554,7 +554,6 @@ def parse_udp_response(port, data):
         return ""
     if port == 53:
         try:
-            # Tenta achar strings TXT no final da resposta DNS
             txt = re.findall(rb"[\x20-\x7e]{4,}", data)
             for s in txt:
                 if b"version" not in s.lower() and b"bind" not in s.lower():
@@ -817,6 +816,82 @@ def grab_imap_pop3(ip, port, timeout=1.2, use_tls=False):
     except Exception:
         return ""
 
+def ber_read_tlv(data, off):
+    if off >= len(data):
+        return None, None, off
+    tag = data[off]
+    off += 1
+    if off >= len(data):
+        return None, None, off
+    l = data[off]
+    off += 1
+    if l & 0x80:
+        n = l & 0x7f
+        if n == 0 or off + n > len(data):
+            return None, None, off
+        l = int.from_bytes(data[off:off + n], "big")
+        off += n
+    if off + l > len(data):
+        return None, None, off
+    return tag, data[off:off + l], off + l
+
+def parse_ldap_rootdse(data):
+    res = {}
+    def parse_attrs(buf):
+        o = 0
+        while o < len(buf):
+            t, v, o2 = ber_read_tlv(buf, o)
+            if t is None:
+                break
+            if t == 0x30:
+                o3 = 0
+                attr_name = None
+                attr_vals = []
+                while o3 < len(v):
+                    t3, v3, o4 = ber_read_tlv(v, o3)
+                    if t3 is None:
+                        break
+                    if t3 == 0x04:
+                        attr_name = v3.decode("latin1", errors="ignore")
+                    elif t3 == 0x31:
+                        o5 = 0
+                        while o5 < len(v3):
+                            t5, v5, o6 = ber_read_tlv(v3, o5)
+                            if t5 is None:
+                                break
+                            if t5 == 0x04:
+                                attr_vals.append(v5.decode("latin1", errors="ignore"))
+                            o5 = o6
+                    o3 = o4
+                if attr_name:
+                    res[attr_name] = attr_vals
+            o = o2
+
+    def walk(buf):
+        o = 0
+        while o < len(buf):
+            t, v, nxt = ber_read_tlv(buf, o)
+            if t is None:
+                break
+            if t == 0x30:
+                walk(v)
+            elif t == 0x64:  # SearchResultEntry
+                o2 = 0
+                attrs_buf = None
+                while o2 < len(v):
+                    t2, v2, o3 = ber_read_tlv(v, o2)
+                    if t2 is None:
+                        break
+                    if t2 == 0x30:
+                        attrs_buf = v2
+                    o2 = o3
+                if attrs_buf is not None:
+                    parse_attrs(attrs_buf)
+            o = nxt
+
+    walk(data)
+    return res
+
 def grab_ldap(ip, port, timeout=1.5, use_tls=False):
     try:
         raw = open_tcp_socket(ip, port, timeout)
@@ -833,33 +908,33 @@ def grab_ldap(ip, port, timeout=1.5, use_tls=False):
         data = recv_some(s, 8192, timeout)
         parts = []
         if use_tls:
-            parts.append(cert_summary(s))
+            cs = cert_summary(s)
+            if cs:
+                parts.append(cs)
         if data:
-            strings = [x.decode("latin1", errors="ignore") for x in re.findall(rb"[\x20-\x7e]{3,}", data)]
-            keys = [
-                "dnsHostName", "defaultNamingContext", "rootDomainNamingContext",
-                "namingContexts", "supportedLDAPVersion", "vendorName",
-                "vendorVersion", "subschemaSubentry"
-            ]
-            found = {}
-            for i, st in enumerate(strings):
-                if st in keys and i + 1 < len(strings):
-                    found[st] = strings[i + 1]
-            if "dnsHostName" in found:
-                parts.append("dnsHostName=" + found["dnsHostName"])
-            if "defaultNamingContext" in found:
-                parts.append("defaultNamingContext=" + found["defaultNamingContext"])
-            if "rootDomainNamingContext" in found:
-                parts.append("rootDomainNamingContext=" + found["rootDomainNamingContext"])
-            if "vendorName" in found or "vendorVersion" in found:
-                parts.append(" ".join(found.get(k, "") for k in ("vendorName", "vendorVersion")).strip())
-            if not found:
-                # tenta extrair DC=... diretamente
+            attrs = parse_ldap_rootdse(data)
+            if attrs:
+                for key, label in (
+                    ("dnsHostName", "dnsHostName"),
+                    ("defaultNamingContext", "defaultNamingContext"),
+                    ("rootDomainNamingContext", "rootDomainNamingContext"),
+                    ("namingContexts", "namingContexts"),
+                    ("vendorName", "vendorName"),
+                    ("vendorVersion", "vendorVersion"),
+                ):
+                    vals = attrs.get(key)
+                    if vals:
+                        parts.append(f"{label}=" + ",".join(vals))
+            else:
+                # fallback: extrai strings limpas com DC= ou FQDN
+                strings = [x.decode("latin1", errors="ignore") for x in re.findall(rb"[\x20-\x7e]{4,}", data)]
                 for st in strings:
-                    if "DC=" in st:
-                        parts.append(st)
-                        break
-        return " | ".join(x for x in parts if x)[:240]
+                    clean = re.sub(r"[^A-Za-z0-9._=\-,:/ ]+", "", st).strip()
+                    if "DC=" in clean:
+                        parts.append(clean[:120])
+                    elif ".loc" in clean and "." in clean:
+                        parts.append("dnsHostName=" + clean[:120])
+        return " | ".join(dict.fromkeys(x for x in parts if x))[:260]
     except Exception:
         return ""
     finally:
@@ -876,25 +951,33 @@ def grab_smb(ip, port, timeout=1.5):
     try:
         hdr = bytearray(64)
         hdr[0:4] = b"\xfeSMB"
-        struct.pack_into("<H", hdr, 4, 64)
-        struct.pack_into("<H", hdr, 6, 0)
-        struct.pack_into("<I", hdr, 8, 0)
-        struct.pack_into("<H", hdr, 12, 0)
-        struct.pack_into("<H", hdr, 14, 1)
+        struct.pack_into("<H", hdr, 4, 64)   # StructureSize
+        struct.pack_into("<H", hdr, 6, 1)    # CreditCharge
+        struct.pack_into("<H", hdr, 12, 0)   # Command = Negotiate
+        struct.pack_into("<H", hdr, 14, 1)   # CreditRequest
         dialects = [0x0202, 0x0210, 0x0300, 0x0302, 0x0311]
         body = bytearray(36 + 2 * len(dialects))
-        struct.pack_into("<H", body, 0, 36)
-        struct.pack_into("<H", body, 2, len(dialects))
-        struct.pack_into("<H", body, 4, 1)
+        struct.pack_into("<H", body, 0, 36)              # StructureSize
+        struct.pack_into("<H", body, 2, len(dialects))   # DialectCount
+        struct.pack_into("<H", body, 4, 1)               # SecurityMode (signing)
+        struct.pack_into("<H", body, 6, 0)               # Reserved
+        struct.pack_into("<I", body, 8, 0)               # Capabilities
+        body[12:28] = os.urandom(16)                     # ClientGuid
         for idx, d in enumerate(dialects):
             struct.pack_into("<H", body, 36 + idx * 2, d)
         smb = bytes(hdr) + bytes(body)
         s.sendall(struct.pack(">I", len(smb)) + smb)
         resp = recv_some(s, 2048, timeout)
-        if len(resp) >= 74 and resp[4:8] == b"\xfeSMB":
-            dialect = struct.unpack_from("<H", resp, 72)[0]
-            dname = {0x0202: "2.0.2", 0x0210: "2.1", 0x0300: "3.0", 0x0302: "3.0.2", 0x0311: "3.1.1"}.get(dialect, hex(dialect))
-            return f"SMB {dname} (SMB2/SMB3 negotiate)"
+        idx = resp.find(b"\xfeSMB")
+        if idx != -1 and len(resp) >= idx + 74:
+            status = struct.unpack_from("<I", resp, idx + 8)[0]
+            struct_size = struct.unpack_from("<H", resp, idx + 64)[0]
+            if status != 0:
+                return f"SMB2 error 0x{status:08x}"
+            if struct_size == 65:
+                dialect = struct.unpack_from("<H", resp, idx + 68)[0]
+                dname = {0x0202: "2.0.2", 0x0210: "2.1", 0x0300: "3.0", 0x0302: "3.0.2", 0x0311: "3.1.1"}.get(dialect, hex(dialect))
+                return f"SMB {dname} (SMB2/SMB3 negotiate)"
         if resp.startswith(b"\xffSMB") or b"\xffSMB" in resp:
             return "SMB1 negotiate response"
         return ""
@@ -1123,7 +1206,6 @@ def grab_tcp_banner(ip, port, timeout=1.5):
             info = grab_smtp(ip, port, timeout=timeout, use_tls=True)
             if info:
                 return info
-        # fallback TLS cert direto
         try:
             raw = open_tcp_socket(ip, port, timeout)
             s = wrap_tls(raw, split_ip_scope(ip)[0], timeout)
@@ -1228,7 +1310,6 @@ def scan_tcp_ports(ip, ports, args, limiter):
                         open_ports.append(res)
         return open_ports
 
-    # Modo rápido com selectors (sem limite de taxa)
     for start in range(0, len(ports), args.batch):
         batch_ports = ports[start:start + args.batch]
         sel = selectors.DefaultSelector()
@@ -1281,13 +1362,10 @@ def scan_tcp_ports(ip, ports, args, limiter):
                     pass
                 s.close()
 
+        # CORREÇÃO CRÍTICA: sockets que ainda estão em pending expiraram (timeout).
+        # Eles NÃO completaram o handshake TCP, portanto são filtered (ou retry), nunca open.
         for s, p in list(pending.items()):
-            err = s.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
-            if err == 0:
-                open_ports.append((p, "open", "syn-ack"))
-            elif err == errno.ECONNREFUSED:
-                pass
-            elif args.retries > 0:
+            if args.retries > 0:
                 retry_ports.append(p)
             try:
                 sel.unregister(s)
@@ -1378,14 +1456,11 @@ def scan_udp_ports(ip, ports, args, limiter):
             s.close()
         sel.close()
 
-        # Segunda sonda para portas com múltiplos probes conhecidos
         still = []
         for p in set(open_filtered):
             probes = UDP_PROBES.get(p, [])
             if len(probes) > 1:
                 still.append(p)
-            else:
-                pass
         if still:
             for p in still:
                 fam, sa = socket_target(ip, p)
@@ -1440,7 +1515,6 @@ def scan_local_listeners(ip, args, tcp_ports_set, udp_ports_set, limiter):
             version_parts.append(f"bind={item['bind']}")
         if item["proc"]:
             version_parts.append(f"proc={item['proc']}" + (f"(pid={item['pid']})" if item["pid"] else ""))
-        # Banner grab local:
         if args.banners:
             bind = item["bind"]
             if bind in ("*", "0.0.0.0", "::"):
@@ -1564,7 +1638,6 @@ def main():
             if udp_ports:
                 udp_open, udp_open_filtered = scan_udp_ports(ip, udp_ports, args, limiter)
 
-            # Banner/versão para TCP aberto
             if args.banners and tcp_open:
                 workers = min(64, max(1, len(tcp_open)))
                 with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
